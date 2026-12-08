@@ -1,0 +1,21 @@
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local private workspace outputs (keep workspace-template/ only)
+workspace/
+
+# Local runtime tool artifacts & proof screenshots
+tools/bot-token-stats/reports/
+tools/draft-uploader/proofs/
+
+# Logs, secrets, OS & editor files
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+desktop.ini
