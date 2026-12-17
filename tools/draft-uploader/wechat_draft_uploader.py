@@ -15,6 +15,8 @@ from playwright.sync_api import sync_playwright
 
 from common import (
     DEFAULT_CDP_URL,
+    build_wechat_preview_html,
+    collect_wechat_images,
     ensure_cdp_online,
     markdown_to_wechat_html,
     parse_wechat_html_package,
@@ -447,7 +449,7 @@ def upload_wechat_draft(
             editor_page.keyboard.press("Control+A")
             editor_page.keyboard.press("Backspace")
 
-            pasted_ok = body_loc.evaluate(
+            body_loc.evaluate(
                 """(bodyEl, payload) => {
                     bodyEl.focus();
                     const dt = new DataTransfer();
@@ -459,14 +461,31 @@ def upload_wechat_draft(
                         clipboardData: dt
                     });
                     bodyEl.dispatchEvent(evt);
-                    return (bodyEl.innerText || '').trim().length > 0;
                 }""",
                 {"html": html_with_anchors, "plain": plain_text},
             )
+
+            # Handle WeChat MP's 「内容结构检测」 paste-intercept dialog if it appears
+            time.sleep(0.8)
+            continue_btn = editor_page.locator(
+                '#js_vue_dialog button:has-text("继续插入"):visible, '
+                '.weui-desktop-dialog button:has-text("继续插入"):visible'
+            ).first
+            if continue_btn.count() > 0:
+                try:
+                    continue_btn.click()
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+
+            pasted_ok = body_loc.evaluate(
+                """(bodyEl) => {
+                    const txt = (bodyEl.innerText || '').replace('从这里开始写正文', '').trim();
+                    return txt.length > 0;
+                }"""
+            )
             if not pasted_ok:
                 raise RuntimeError("向微信正文编辑器注入富文本 HTML 失败。")
-
-            time.sleep(0.8)
 
             # Upload each inline image in order
             uploaded_inline: list[dict[str, Any]] = []
@@ -583,6 +602,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--summary", help="显式指定推荐摘要（覆盖文件内提取结果）")
     parser.add_argument("--author", help="可选：填入作者名")
     parser.add_argument("--cover", type=Path, help="头条封面图路径（建议 2.35:1 PNG/JPG）")
+    parser.add_argument(
+        "--images-dir",
+        type=Path,
+        help="与 --from-md 联用：自动按文件名顺序嵌入正文插图并识别默认封面",
+    )
+    parser.add_argument(
+        "--inline-images",
+        nargs="+",
+        type=Path,
+        help="与 --from-md 联用：显式指定正文插图路径顺序",
+    )
+    parser.add_argument(
+        "--strip-verify-tags",
+        action="store_true",
+        help="与 --from-md 联用：将正文中的【待核实】替换为“官方暂未公布”（不改动原文件）",
+    )
+    parser.add_argument(
+        "--export-html",
+        type=Path,
+        help="导出带复制工具栏的微信排版预览 HTML 文件",
+    )
+    parser.add_argument(
+        "--render-only",
+        action="store_true",
+        help="仅离线渲染 Markdown 并导出 --export-html，不连接 Chrome 也不推草稿箱",
+    )
     parser.add_argument("--cdp-url", default=DEFAULT_CDP_URL, help="Chrome CDP 地址")
     parser.add_argument(
         "--auto-launch",
@@ -617,6 +662,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.render_only and not args.export_html:
+        raise SystemExit("使用 --render-only 时必须同时指定 --export-html <导出路径>。")
+
+    auto_cover: Path | None = None
     if args.html_file:
         hp = args.html_file.expanduser().resolve()
         if not hp.is_file():
@@ -628,13 +677,65 @@ def main(argv: list[str] | None = None) -> int:
         mp = args.from_md.expanduser().resolve()
         if not mp.is_file():
             raise SystemExit(f"Markdown 文件不存在: {mp}")
+        collected_inline, auto_cover = collect_wechat_images(
+            images_dir=args.images_dir,
+            explicit_inline=args.inline_images,
+        )
         html_body, plain_text, inline_imgs, ext_title, ext_summary = (
-            markdown_to_wechat_html(mp, title_index=args.title_index)
+            markdown_to_wechat_html(
+                mp,
+                title_index=args.title_index,
+                inline_images=collected_inline if collected_inline else None,
+                strip_verify_tags=args.strip_verify_tags,
+            )
         )
 
     title = (args.title or ext_title).strip()
     summary = (args.summary if args.summary is not None else ext_summary).strip()
-    cover_path = args.cover.expanduser().resolve() if args.cover else None
+    cover_path = args.cover.expanduser().resolve() if args.cover else auto_cover
+
+    exported_html_path: Path | None = None
+    if args.export_html:
+        exported_html_path = args.export_html.expanduser().resolve()
+        exported_html_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_html = build_wechat_preview_html(
+            title=title,
+            summary=summary,
+            html_with_anchors=html_body,
+            inline_images=inline_imgs,
+            out_html_path=exported_html_path,
+        )
+        exported_html_path.write_text(preview_html, encoding="utf-8")
+
+    if args.render_only:
+        render_res = {
+            "ok": True,
+            "platform": "wechat",
+            "mode": "render-only",
+            "title": title,
+            "summary": summary,
+            "summary_length": len(summary or ""),
+            "body_chars": len(re.sub(r"\s+", "", plain_text)),
+            "table_count": html_body.count("<table"),
+            "inline_images_count": len(inline_imgs),
+            "inline_images": [str(p) for p in inline_imgs],
+            "cover_file": str(cover_path) if cover_path else None,
+            "exported_html": str(exported_html_path),
+        }
+        if args.json:
+            print(json.dumps(render_res, ensure_ascii=False, indent=2))
+        else:
+            print("=== 微信公众号离线 HTML 渲染结果 ===")
+            print(f"标题: {render_res['title']}")
+            print(
+                f"摘要 ({render_res['summary_length']} 字): {render_res['summary']}"
+            )
+            print(
+                f"正文非空字符: {render_res['body_chars']} | 表格数: {render_res['table_count']} | 插图数: {render_res['inline_images_count']}"
+            )
+            print(f"封面图: {render_res['cover_file'] or '未指定'}")
+            print(f"导出 HTML: {render_res['exported_html']}")
+        return 0
 
     res = upload_wechat_draft(
         title=title,
@@ -651,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         proof_arg=args.proof,
         keep_tab=args.keep_tab,
     )
+    if exported_html_path:
+        res["exported_html"] = str(exported_html_path)
 
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -665,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"封面图: {res['cover_file'] if res['cover_uploaded'] else '未指定'}"
         )
+        if exported_html_path:
+            print(f"导出 HTML: {exported_html_path}")
         if res["proof_screenshot"]:
             print(f"存证截图: {res['proof_screenshot']}")
 

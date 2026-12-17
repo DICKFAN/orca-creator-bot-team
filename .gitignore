@@ -11,6 +11,7 @@ workspace/
 # Local runtime tool artifacts & proof screenshots
 tools/bot-token-stats/reports/
 tools/draft-uploader/proofs/
+tools/topic-fetcher/cache/
 
 # Logs, secrets, OS & editor files
 *.log

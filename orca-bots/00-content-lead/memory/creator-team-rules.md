@@ -125,7 +125,10 @@
 - **硬规则进文档**：新会话与 Subagent 不继承聊天历史，所有硬规则与偏好必须落盘并通过文件路径显式传递。
 - **定时任务克制频率**：默认每日 1–2 次或按周运行，禁止 15 分钟级高频盲轮询；专员调度早于主管汇总（建议工作日 08:30 晨报、周一 09:00 周排期、周五 17:00 周报与审计）。
 - **CLI/API 优先于浏览器**：采集与读网页优先 `agent-reach`、RSS、公开 CLI 或导出 CSV/JSON 到 `workspace/data/`。
-- **机械工作脚本化**：字数统计、格式校验、30 天标题查重优先用脚本或命令行核对。
+- **机械工作脚本化**：字数统计、格式校验、30 天标题查重、草稿推送（`tools\draft-uploader\upload_wechat_draft.ps1` / `upload_xhs_draft.ps1`）、开后台页（`tools\draft-uploader\open_creator_page.ps1`）与 JSON 批量卡片渲染（`tools\draft-uploader\render_cards.ps1`）优先用固定脚本完成；文案或 HTML 已就绪推草稿箱时严禁手写 HTML 或再起 Worker。
+- **派生机械 Worker 降级轻量模型**：仅当确需新建一套配图 PNG 时才启动 1 个合并 Worker，必须显式传入 `--agent antigravity --model <light-model> --effort medium`，指令其优先用 `render_cards.ps1` 写 JSON 规格出图并调固定上传脚本，工具调用控制在 8 次以内。
+- **命令合批与排错熔断**：新线程首轮并行读取 `style-memory-card.md` 与 `published-history.md`；立项/派活/设状态及验收评论/关单合批为 1 条命令。工具脚本报错时，绝不在群聊读工具源码排查，也不向高上下文旧 Worker 追加排错，只附报错摘要回报老板或另开新线程。
+- **短线程提醒与 0-Token 尾注**：坚持“一选题一新线程”；每通过闸口 ② 定稿归档，或单线程满 12 轮 / 跨自然日时，在回复末尾明确提醒老板点 `+ → New thread` 开新线程；每次草稿落地交付末尾附 1 行可直接本地运行的 0-Token 重推或打开命令。
 - **每周成本审计**：每周五配合老板按 `templates/routine-audit-weekly.md` 审计定时任务，低采纳或高耗能任务立即降频、脚本化或关停。
 
 ---

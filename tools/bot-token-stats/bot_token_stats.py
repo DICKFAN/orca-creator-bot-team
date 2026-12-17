@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import datetime as dt
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -36,6 +38,18 @@ RE_ORIG_INSTR = re.compile(
     r"Original human instruction[^:]*:\s*\r?\n([^\r\n<]+)", re.MULTILINE
 )
 RE_GROUP_NAME = re.compile(r'You are responding in the shared group "([^"]+)"')
+RE_WORKER_MARKER = re.compile(r"You are a dispatched worker\.", re.IGNORECASE)
+RE_WORKER_COORD = re.compile(
+    r"Your coordinator's Orca session ID is:\s*(?:orca_session_id:)?([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+RE_WORKER_TASK = re.compile(
+    r"Your task ID is:\s*(task_[A-Za-z0-9_-]+)", re.IGNORECASE
+)
+RE_TASK_ID_ANY = re.compile(r"\btask_[a-z0-9]{8,}\b", re.IGNORECASE)
+RE_WORKER_DISPATCH_HINT = re.compile(
+    r"(?:worker-start|structworker_|worker_done)", re.IGNORECASE
+)
 
 
 @dataclass
@@ -100,6 +114,8 @@ class SessionRecord:
     bucket: TokenBucket
     by_day: dict[str, TokenBucket]
     by_model: dict[str, TokenBucket]
+    coordinator_session_id: str = ""
+    worker_task_id: str = ""
 
 
 def default_bots_dir() -> Path:
@@ -361,13 +377,49 @@ def clean_single_line(text: str, max_len: int = 48) -> str:
     return truncate_display(collapsed, max_len)
 
 
+RE_USER_REQUEST = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>")
+RE_META_BLOCKS = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>"
+)
+
+
+def extract_clean_user_prompt(raw_text: str) -> str:
+    """Strip Orca wrapper tags and injected system blocks to recover the user's actual message."""
+    if not raw_text:
+        return ""
+    m_req = RE_USER_REQUEST.search(raw_text)
+    body = m_req.group(1) if m_req else RE_META_BLOCKS.sub(" ", raw_text)
+    if ">>>" in body:
+        body = body.rsplit(">>>", 1)[-1]
+    blocks = [b.strip() for b in re.split(r"\r?\n\s*\r?\n", body) if b.strip()]
+    kept: list[str] = []
+    for blk in blocks:
+        if blk.startswith("[") and blk.endswith("]"):
+            continue
+        if "you are in your first run" in blk.lower() and (
+            blk.startswith("[") or "Orca" in blk
+        ):
+            continue
+        kept.append(blk)
+    return "\n".join(kept).strip()
+
+
 def extract_session_title(
     meta_title: str,
     meta_preview: str,
     first_user: str,
     session_kind: str,
+    last_window_user: str = "",
 ) -> str:
     """Choose a concise human-readable title/summary for a session."""
+    if session_kind == "Home Chat":
+        cleaned_last = extract_clean_user_prompt(last_window_user)
+        if cleaned_last:
+            return clean_single_line(cleaned_last, 44)
+        if meta_title and not meta_title.lstrip().startswith("[tool "):
+            return clean_single_line(meta_title, 44)
+        return "Home Chat 直聊"
+
     if meta_title and not meta_title.lstrip().startswith("[tool "):
         return clean_single_line(meta_title, 44)
 
@@ -398,8 +450,14 @@ def extract_session_title(
     return cleaned or "(无标题)"
 
 
-def classify_session_kind(ws0: str, meta_title: str, first_user: str) -> str:
-    """Classify a bot session into 后台维护 / 首次初始化 / 群聊/派单 / 日常对话."""
+def classify_session_kind(
+    ws0: str,
+    meta_title: str,
+    first_user: str,
+    total_user_turns: int = 1,
+    has_non_first_day_activity: bool = False,
+) -> str:
+    """Classify a bot session into 后台维护 / 首次初始化 / Home Chat / 群聊/派单 / 日常对话."""
     ws0_lower = (ws0 or "").lower()
     title_lower = (meta_title or "").lower()
     user_lower = (first_user or "").lower()
@@ -411,6 +469,8 @@ def classify_session_kind(ws0: str, meta_title: str, first_user: str) -> str:
     ):
         return "后台维护"
     if "you are in your first run" in user_lower:
+        if total_user_turns > 1 or has_non_first_day_activity:
+            return "Home Chat"
         return "首次初始化"
     if (
         "shared group" in user_lower
@@ -419,6 +479,77 @@ def classify_session_kind(ws0: str, meta_title: str, first_user: str) -> str:
     ):
         return "群聊/派单"
     return "日常对话"
+
+
+def extract_worker_refs(first_user: str) -> tuple[str, str]:
+    """Extract coordinator session ID and task ID from a dispatched worker prompt."""
+    if not first_user or not RE_WORKER_MARKER.search(first_user):
+        return "", ""
+    coord_match = RE_WORKER_COORD.search(first_user)
+    task_match = RE_WORKER_TASK.search(first_user)
+    coord_id = coord_match.group(1).strip() if coord_match else ""
+    task_id = task_match.group(1).strip() if task_match else ""
+    return coord_id, task_id
+
+
+def collect_spawned_task_ids(transcript_path: Path) -> set[str]:
+    """Collect dispatched task_* IDs referenced inside a bot's own transcript."""
+    has_hint = False
+    found_ids: set[str] = set()
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                if not has_hint and RE_WORKER_DISPATCH_HINT.search(raw_line):
+                    has_hint = True
+                for tid in RE_TASK_ID_ANY.findall(raw_line):
+                    found_ids.add(tid.lower())
+    except OSError:
+        return set()
+    return found_ids if has_hint else set()
+
+
+def load_orca_bot_chat_map(registered_bots: list[BotInfo]) -> dict[str, BotInfo]:
+    """Query `orca bot chats --bot <name> --all --json` lazily to map chat IDs to bots."""
+    if not registered_bots:
+        return {}
+
+    def query_one(bot: BotInfo) -> tuple[BotInfo, list[str]]:
+        try:
+            proc = subprocess.run(
+                ["orca", "bot", "chats", "--bot", bot.name, "--all", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return bot, []
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return bot, []
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError:
+            return bot, []
+        chats = (payload.get("result") or {}).get("chats") or []
+        ids: list[str] = []
+        for ch in chats:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("id") or "").strip()
+            if cid.lower().startswith("chat:"):
+                cid = cid[5:].strip()
+            if cid:
+                ids.append(cid.lower())
+        return bot, ids
+
+    chat_map: dict[str, BotInfo] = {}
+    max_workers = min(4, max(1, len(registered_bots)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for bot, chat_ids in pool.map(query_one, registered_bots):
+            for cid in chat_ids:
+                chat_map[cid] = bot
+    return chat_map
 
 
 def attribute_session(
@@ -471,6 +602,11 @@ def parse_transcript(
     meta_preview = meta.preview if meta else ""
 
     first_user = ""
+    first_user_date: dt.date | None = None
+    total_user_turns = 0
+    last_user_any = ""
+    last_window_user = ""
+    has_non_first_day_activity = False
     bucket = TokenBucket()
     by_day: dict[str, TokenBucket] = {}
     by_model: dict[str, TokenBucket] = {}
@@ -487,8 +623,26 @@ def parse_transcript(
             except Exception:
                 continue
 
-            if not first_user and obj.get("type") == "USER_INPUT" and obj.get("content"):
-                first_user = str(obj["content"])
+            if obj.get("type") == "USER_INPUT" and obj.get("content"):
+                raw_user = str(obj["content"])
+                if not first_user:
+                    first_user = raw_user
+                u_dt = parse_iso_to_local(str(obj.get("created_at") or ""))
+                if first_user_date is None and u_dt is not None:
+                    first_user_date = u_dt.date()
+                cleaned_u = extract_clean_user_prompt(raw_user)
+                if cleaned_u:
+                    total_user_turns += 1
+                    last_user_any = raw_user
+                    if u_dt is not None:
+                        u_date = u_dt.date()
+                        in_win = (since_date is None or u_date >= since_date) and (
+                            until_date is None or u_date <= until_date
+                        )
+                        if in_win:
+                            last_window_user = raw_user
+                    elif since_date is None and until_date is None:
+                        last_window_user = raw_user
 
             inp = obj.get("input_tokens")
             cache_read = obj.get("cache_read_tokens")
@@ -512,6 +666,8 @@ def parse_transcript(
                     continue
                 if until_date is not None and step_date > until_date:
                     continue
+                if first_user_date is not None and step_date != first_user_date:
+                    has_non_first_day_activity = True
                 day_key = step_date.isoformat()
                 if last_active is None or step_dt > last_active:
                     last_active = step_dt
@@ -540,10 +696,25 @@ def parse_transcript(
     is_bot, owner_name, owner_folder, norm_ws0 = attribute_session(
         ws0, first_user, path_to_bot, name_to_bot, folder_to_bot
     )
+    coord_id, task_id = ("", "") if is_bot else extract_worker_refs(first_user)
     session_kind = (
-        classify_session_kind(ws0, meta_title, first_user) if is_bot else "普通会话"
+        classify_session_kind(
+            ws0,
+            meta_title,
+            first_user,
+            total_user_turns=total_user_turns,
+            has_non_first_day_activity=has_non_first_day_activity,
+        )
+        if is_bot
+        else "普通会话"
     )
-    title = extract_session_title(meta_title, meta_preview, first_user, session_kind)
+    title = extract_session_title(
+        meta_title,
+        meta_preview,
+        first_user,
+        session_kind,
+        last_window_user=last_window_user or last_user_any,
+    )
 
     return SessionRecord(
         conversation_id=cid,
@@ -559,6 +730,8 @@ def parse_transcript(
         bucket=bucket,
         by_day=by_day,
         by_model=by_model,
+        coordinator_session_id=coord_id,
+        worker_task_id=task_id,
     )
 
 
@@ -844,6 +1017,8 @@ def render_tables(
     fmt_tbl = format_md_table if markdown else format_table
 
     parts: list[str] = []
+    worker_count = sum(1 for s in bot_sessions if s.session_kind == "派生Worker")
+    worker_note = f"（含 {worker_count} 个派生Worker）" if worker_count > 0 else ""
     if markdown:
         parts.append("# Orca Bots Token 消耗统计报告\n")
         parts.append(f"- **统计时间**: {now_str}")
@@ -852,7 +1027,7 @@ def render_tables(
             f"- **已注册 Bot**: {len(registered_bots)} 个"
             + (f"（筛选: {', '.join(sorted(selected_bots))}）" if selected_bots else "")
         )
-        parts.append(f"- **纳入 Bot 会话**: {len(bot_sessions)} 个")
+        parts.append(f"- **纳入 Bot 会话**: {len(bot_sessions)} 个{worker_note}")
         if not include_non_bots:
             parts.append(
                 f"- **未计入非 Bot 普通会话**: {len(non_bot_sessions)} 个（加 `--all` 可查看）"
@@ -862,7 +1037,7 @@ def render_tables(
         parts.append("=== Orca Bots Token 消耗统计 ===")
         parts.append(
             f"统计时间: {now_str} | 时间范围: {range_str} | "
-            f"已注册 Bot: {len(registered_bots)} | 匹配 Bot 会话: {len(bot_sessions)}"
+            f"已注册 Bot: {len(registered_bots)} | 匹配 Bot 会话: {len(bot_sessions)}{worker_note}"
         )
         if not include_non_bots:
             parts.append(
@@ -1187,6 +1362,9 @@ def build_json_payload(
         },
         "registered_bots_count": len(registered_bots),
         "matched_bot_sessions_count": len(report["bot_sessions"]),
+        "matched_worker_sessions_count": sum(
+            1 for s in report["bot_sessions"] if s.session_kind == "派生Worker"
+        ),
         "non_bot_sessions_count": len(report["non_bot_sessions"]),
         "bots_summary": [
             {
@@ -1232,6 +1410,12 @@ def build_json_payload(
                 else None,
                 "models": sorted(s.by_model.keys()),
                 "transcript_path": str(s.transcript_path),
+                **(
+                    {"coordinator_session_id": s.coordinator_session_id}
+                    if s.coordinator_session_id
+                    else {}
+                ),
+                **({"worker_task_id": s.worker_task_id} if s.worker_task_id else {}),
                 **bkt_dict(s.bucket),
             }
             for s in report["bot_sessions"]
@@ -1330,6 +1514,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="以结构化 JSON 格式输出到标准输出",
     )
     parser.add_argument(
+        "--exclude-workers",
+        action="store_true",
+        help="不将 Bot 派出的 Worker 会话归入 Bot 汇总（留在非 Bot 列表）",
+    )
+    parser.add_argument(
+        "--no-orca-cli",
+        action="store_true",
+        help="禁用 `orca bot chats` 兜底查询，仅使用离线日志关联",
+    )
+    parser.add_argument(
         "--bots-dir",
         type=Path,
         default=default_bots_dir(),
@@ -1391,6 +1585,50 @@ def main(argv: list[str] | None = None) -> int:
         )
         if rec is not None:
             sessions.append(rec)
+
+    if not args.exclude_workers:
+        worker_candidates = [
+            s
+            for s in sessions
+            if not s.is_bot and (s.worker_task_id or s.coordinator_session_id)
+        ]
+        if worker_candidates:
+            task_id_to_bot: dict[str, BotInfo] = {}
+            for tf in transcript_files:
+                cid = tf.parents[2].name
+                meta = meta_map.get(cid)
+                ws0 = meta.workspace_uris[0] if (meta and meta.workspace_uris) else ""
+                norm_ws0 = normalize_fs_path(ws0)
+                if not norm_ws0 or norm_ws0 not in path_to_bot:
+                    continue
+                owner_bot = path_to_bot[norm_ws0]
+                for tid in collect_spawned_task_ids(tf):
+                    task_id_to_bot[tid] = owner_bot
+
+            unresolved: list[SessionRecord] = []
+            for s in worker_candidates:
+                matched_bot = (
+                    task_id_to_bot.get(s.worker_task_id.lower())
+                    if s.worker_task_id
+                    else None
+                )
+                if matched_bot is not None:
+                    s.is_bot = True
+                    s.owner_name = matched_bot.name
+                    s.owner_folder = matched_bot.folder_name
+                    s.session_kind = "派生Worker"
+                elif s.coordinator_session_id:
+                    unresolved.append(s)
+
+            if unresolved and not args.no_orca_cli:
+                chat_map = load_orca_bot_chat_map(registered_bots)
+                for s in unresolved:
+                    matched_bot = chat_map.get(s.coordinator_session_id.lower())
+                    if matched_bot is not None:
+                        s.is_bot = True
+                        s.owner_name = matched_bot.name
+                        s.owner_folder = matched_bot.folder_name
+                        s.session_kind = "派生Worker"
 
     selected_bots = set(args.bots) if args.bots else None
     report = build_report_data(registered_bots, sessions, selected_bots)

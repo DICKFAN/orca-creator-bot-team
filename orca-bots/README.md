@@ -23,11 +23,12 @@
 
 ---
 
-## 二、省 90% Token 的 4 条实测配置建议（强烈建议）
+## 二、省 90% Token 的 5 条实测配置建议（强烈建议）
 
-根据真实生产会话日志复盘，多 Bot 群聊如果不加限制容易发生“上下文滚雪球 + 跨模型缓存失效 + 浏览器 DOM 撑爆对话”，请按以下 4 点配置：
+根据真实生产会话日志复盘，多 Bot 群聊如果不加限制容易发生“上下文滚雪球 + 跨模型缓存失效 + 浏览器 DOM 撑爆对话 + 派生重活 Worker”，请按以下 5 点配置：
 
-1. **只给「总编」选单一固定模型**：在 Orca 模型选择器中为总编锁定单一常规模型，避免规划/执行双模型频繁切换导致历史上下文缓存失效。
-2. **「总编」不挂载浏览器 MCP**：保持 4 个 Bot 默认都不挂载 `chrome-devtools` MCP；小红书与微信公众号草稿推送改用零 Token 的本地 Playwright 脚本（见 [../tools/draft-uploader](../tools/draft-uploader)）。
-3. **坚持“一选题一新会话”**：每定稿 1 篇内容或单会话满 5 轮即新开群聊（或使用 `/compact`），跨会话状态通过 `workspace/lead/` 文件交接。
-4. **调低默认后台自跑任务**：在每个 Bot 的 **Settings** 中按需关闭 **Look around**，并将 **Memory upkeep** 调为低频，避免后台静默消耗配额。
+1. **所有 Bot 统一锁定单一固定模型**（尤其是 `总编`、`选题研究员`、`脚本撰稿人`）：在 Orca 模型选择器中为每个 Bot 锁定单一常规模型，避免规划/执行双模型频繁切换导致历史上下文缓存失效。
+2. **「总编」不挂载浏览器 MCP，图文渲染/传稿全部脚本化**：保持 4 个 Bot 默认都不挂载 `chrome-devtools` MCP；卡片配图用 [render_cards.ps1](../tools/draft-uploader/render_cards.ps1)（JSON 批量渲染），Markdown 直推公众号/小红书草稿与打开后台页直接调用 [../tools/draft-uploader](../tools/draft-uploader) 的 0-Token 脚本；若确需派生配图渲染 Worker，显式指定轻量模型档位（`--model <light-model> --effort medium`）。
+3. **「选题研究员」改用低上下文批量抓取器**：通过 [../tools/topic-fetcher](../tools/topic-fetcher) 抓取榜单与 RSS 并控制单轮搜索/命令次数，避免把 150 KB+ 原始网页灌入上下文。
+4. **坚持“一选题一新线程”与 `Item` 状态闭环**：每定稿 1 篇内容（过闸口 ②）、单线程满 12 轮或跨天时，点群顶部 `+ → New thread` 开新线程；派活后及时把 Item 设为 `waiting`、收尾切为 `needs-you`/`done`，避免系统重复唤醒。
+5. **调低默认后台自跑任务**：在每个 Bot 的 **Settings** 中按需关闭 **Look around**，并将 **Memory upkeep** 调为低频，避免后台静默消耗配额。

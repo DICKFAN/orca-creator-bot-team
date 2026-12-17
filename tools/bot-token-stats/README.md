@@ -26,9 +26,13 @@
 
 # 6. 导出 Markdown 报告与 Excel 友好的 UTF-8 BOM CSV 明细
 .\tools\bot-token-stats\run_stats.ps1 -ExportMd -ExportCsv
+
+# 7. 若需剔除 Bot 派出的 Worker 会话，或强制离线不调 orca CLI
+.\tools\bot-token-stats\run_stats.ps1 -ExcludeWorkers
+.\tools\bot-token-stats\run_stats.ps1 -NoOrcaCli
 ```
 
-也可直接调用 Python 脚本（完整参数支持 `--since YYYY-MM-DD`、`--until YYYY-MM-DD`、`--no-sessions`、`--json` 及自定义路径）：
+也可直接调用 Python 脚本（完整参数支持 `--since YYYY-MM-DD`、`--until YYYY-MM-DD`、`--no-sessions`、`--exclude-workers`、`--no-orca-cli`、`--json` 及自定义路径）：
 
 ```powershell
 python .\tools\bot-token-stats\bot_token_stats.py --days 7 --export-md
@@ -47,7 +51,7 @@ python .\tools\bot-token-stats\bot_token_stats.py --days 7 --export-md
 | **输出** | `output_tokens` | 模型本步生成内容（回复与工具调用指令）消耗的 Token |
 | **总计 Token** | 三者相加 | `新增输入 + 缓存读取 + 输出` |
 
-> 说明：长群聊或长会话不断追加工具输出时，`缓存读取`会逐轮滚雪球增长；当单次会话占比过高时，可开新话题或在长对话中使用 `/compact` 压缩上下文。
+> 说明：长群聊或长会话不断追加工具输出时，`缓存读取`会逐轮滚雪球增长；当单次会话占比过高时，可新开群聊线程或在原生会话中使用 `/compact` 压缩上下文。
 
 ---
 
@@ -62,7 +66,8 @@ Orca 运行的 Antigravity Bot 会将日志保存在**两处本地目录**，脚
 1. 从 `~/.orca/bots/*/bot.json` 读取所有已注册 Bot 的名称与目录；
 2. 以只读模式（`?mode=ro`，异常时回退 `cache/conversation_metadata.json`）读取 `conversation_summaries.db` 获取每个会话的 `workspace_uris`（缺省时自动沿父子会话继承）；
 3. 优先按主工作区路径精确匹配 Bot；对后台定时任务（如凌晨 3 点的 `Memory upkeep` 处于 `acp-tool-free` 临时目录）及无元数据会话，解析首条输入中的 `orca orchestration send --to "bot:..."`、共享群聊身份提示及 `.orca/bots/<folder>` 路径进行精确归类；
-4. 按触发方式将 Bot 会话自动拆分为：`群聊/派单`、`日常对话`、`首次初始化`、`后台维护`。
+4. **自动识别 Bot 派出的 Worker（`派生Worker`）**：两级归因——① 离线解析 Bot 自身日志（仅限主工作区属于已注册 Bot 的日志）派发的 `task_*` ID 与 Worker 首条提示中的 `Your task ID is:` 精确关联（即使跨天也可识别）；② 若仍未匹配且未传 `--no-orca-cli`，再按需通过 `orca bot chats --bot <name> --all --json` 校验 `coordinator's Orca session ID`；加 `--exclude-workers` / `-ExcludeWorkers` 可将派生 Worker 排除出 Bot 汇总；
+5. 按触发方式将 Bot 会话自动拆分为：`群聊/派单`、`派生Worker`、`Home Chat`、`日常对话`、`首次初始化`、`后台维护`。
 
 ---
 
@@ -74,4 +79,4 @@ Orca 运行的 Antigravity Bot 会将日志保存在**两处本地目录**，脚
 .\tools\bot-token-stats\run_stats.ps1 -Days 7 -ByModel -ExportMd
 ```
 
-生成的报告默认保存在 `tools/bot-token-stats/reports/YYYY-MM-DD-bot-token-report.md`，可直接对照报告中的「按 Bot × 会话类型拆分」与「按日期汇总」两张表核查 `后台维护`（如 `Look around` / `Memory upkeep`）与高频群聊占比，决定是否降频或拆新会话。
+生成的报告默认保存在 `tools/bot-token-stats/reports/YYYY-MM-DD-bot-token-report.md`，可直接对照报告中的「按 Bot × 会话类型拆分」与「按日期汇总」两张表核查 `后台维护`（如 `Look around` / `Memory upkeep`）、`派生Worker` 与高频群聊占比，决定是否降频或拆新线程。

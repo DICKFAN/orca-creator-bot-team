@@ -4,6 +4,7 @@
 
 .EXAMPLE
 .\upload_wechat_draft.ps1 -HtmlFile "..\..\workspace\lead\example-wechat-pack\article.html" -Cover "..\..\workspace\lead\example-wechat-pack\cover.png" -Proof
+.\upload_wechat_draft.ps1 -FromMd "..\..\workspace\script\2026-01-01-example-wechat.md" -TitleIndex 2 -ImagesDir "..\..\workspace\lead\example-wechat-pack" -Proof
 #>
 [CmdletBinding()]
 param(
@@ -14,6 +15,11 @@ param(
     [string]$Summary,
     [string]$Author,
     [string]$Cover,
+    [string]$ImagesDir,
+    [string[]]$InlineImages,
+    [switch]$StripVerifyTags,
+    [string]$ExportHtml,
+    [switch]$RenderOnly,
     [string]$CdpUrl = "http://127.0.0.1:9333",
     [switch]$AutoLaunch,
     [switch]$NoWaitLogin,
@@ -73,6 +79,16 @@ if (-not [string]::IsNullOrWhiteSpace($Title)) { $pyArgs += @("--title", $Title)
 if ($PSBoundParameters.ContainsKey("Summary")) { $pyArgs += @("--summary", $Summary) }
 if (-not [string]::IsNullOrWhiteSpace($Author)) { $pyArgs += @("--author", $Author) }
 if (-not [string]::IsNullOrWhiteSpace($Cover)) { $pyArgs += @("--cover", $Cover) }
+if (-not [string]::IsNullOrWhiteSpace($ImagesDir)) { $pyArgs += @("--images-dir", $ImagesDir) }
+if ($InlineImages) {
+    $pyArgs += "--inline-images"
+    foreach ($im in $InlineImages) {
+        if (-not [string]::IsNullOrWhiteSpace($im)) { $pyArgs += $im }
+    }
+}
+if ($StripVerifyTags) { $pyArgs += "--strip-verify-tags" }
+if (-not [string]::IsNullOrWhiteSpace($ExportHtml)) { $pyArgs += @("--export-html", $ExportHtml) }
+if ($RenderOnly) { $pyArgs += "--render-only" }
 if ($AutoLaunch) { $pyArgs += "--auto-launch" }
 if ($NoWaitLogin) { $pyArgs += "--no-wait-login" }
 if ($DryRun) { $pyArgs += "--dry-run" }

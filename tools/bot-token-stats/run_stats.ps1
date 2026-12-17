@@ -22,6 +22,8 @@ param(
     [switch]$ExportCsv,
     [string]$ExportCsvPath,
     [switch]$Json,
+    [switch]$ExcludeWorkers,
+    [switch]$NoOrcaCli,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$RemainingArgs
 )
@@ -104,6 +106,12 @@ if (-not [string]::IsNullOrWhiteSpace($ExportCsvPath)) {
 }
 if ($Json) {
     $pyArgs += "--json"
+}
+if ($ExcludeWorkers) {
+    $pyArgs += "--exclude-workers"
+}
+if ($NoOrcaCli) {
+    $pyArgs += "--no-orca-cli"
 }
 if ($RemainingArgs) {
     $pyArgs += $RemainingArgs

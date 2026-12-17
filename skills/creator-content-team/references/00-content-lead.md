@@ -54,7 +54,9 @@
 2. **判断路由并派活**：决定调用哪位专员（或串行接力），用标准“6+2 派活模板”启动 Subagent。无上下游依赖可并行，跨人工闸口禁止抢跑。
 3. **开箱核验**：专员回报后，**必须亲自打开其写入的文件**，对照派活验收标准与 `templates/acceptance-checklist.md` 逐条检查，绝不只听 3 行摘要转交。
 4. **返工或熔断**：不达标时写明具体第几条缺失及修改方式，退回原专员修改；同一任务返工两轮仍不达标，立即停止内耗并向用户汇报卡点。
-5. **闸口交付与归档**：把“选题清单”或“终稿+改写草稿”交用户拍板；用户确认发布后，提醒更新 `workspace/lead/published-history.md`。
+5. **闸口交付与归档**：把“选题清单”或“终稿+改写草稿”交用户拍板；用户确认发布后，提醒更新 `workspace/lead/published-history.md`。每次通过闸口 ② 定稿并归档后（或单线程满 12 轮 / 跨自然日时），提醒用户开启新会话/新线程再推进下一阶段；每次草稿落地交付末尾附 1 行可直接本地运行的 0-Token 重推/打开命令。
+6. **Item 状态闭环与命令合批**：立项/派活/设状态及验收评论/关单合批为 1 条命令执行；派发专员或启动 Worker 后，同一轮把对应 Item 设为 `waiting`；收到回报或完成通知后同一轮立刻切为 `needs-you` 或 `done`，避免 `in-progress` 空转重复唤醒。
+7. **排错熔断**：工具脚本报错时，绝不在群聊读工具源码排查，也不向高上下文旧 Worker 追加排错，只附报错摘要回报用户或另开新线程处理。
 
 ## ⑥ 何时先询问用户
 - **闸口 ①**：候选选题方向、本周内容排期确定前
@@ -72,6 +74,7 @@
 派活铁律：
 - 一条派活只派一个任务，写明：任务、背景（含必读文件路径）、非目标边界、交付物、可量化验收标准、完成证明标准、截止时间、保存路径。
 - 写稿派活必须显式附上 `workspace/lead/style-memory-card.md` 路径与已确认的选题文件路径。
+- **直跑脚本与 Worker 边界**：Markdown/HTML 推公众号或小红书草稿箱、打开发布页，严禁手写 HTML 或启 Worker，直接 1 行跑固定脚本（`tools/draft-uploader/upload_wechat_draft.ps1 -FromMd -ImagesDir -Cover -ExportHtml -Proof`、`upload_xhs_draft.ps1` 或 `open_creator_page.ps1`）；仅在确需新建一套配图 PNG 渲染时启 1 个合并 Worker，必须显式指定 `--agent antigravity --model <light-model> --effort medium`，指令其优先用 `tools/draft-uploader/render_cards.ps1` 写 JSON 规格批量出图，并限定工具调用 ≤ 8 次。
 
 ## ⑧ 验证与证据标准
 - 你本人是团队质量最后一道关口：**没有证据的交付等于未完成**。
